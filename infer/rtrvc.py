@@ -1,3 +1,4 @@
+import math
 import traceback
 from time import time as ttime
 import faiss
@@ -88,6 +89,7 @@ class RVC:
             self.pth_path = pth_path
             self.index_path = index_path
             self.index_rate = index_rate
+            self.protect = 0.5
             self.cache_pitch = torch.zeros(
                 1024, device=self.device, dtype=torch.long
             )
@@ -144,6 +146,13 @@ class RVC:
             self.big_npy = self.index.reconstruct_n(0, self.index.ntotal)
             printt(i18n("已启用索引检索"))
         self.index_rate = new_index_rate
+
+    def change_protect(self, new_protect):
+        if not math.isfinite(new_protect):
+            new_protect = 0.5
+        else:
+            new_protect = max(0.0, min(0.5, new_protect))
+        self.protect = new_protect
 
     def get_f0_post(self, f0):
         if not torch.is_tensor(f0):
@@ -247,6 +256,14 @@ class RVC:
             )
             feats = torch.cat((feats, feats[:, -1:, :]), 1)
         t2 = ttime()
+        feats0 = None
+        if self.protect < 0.5 - 1e-6 and self.if_f0 == 1:
+            # Snapshot pre-retrieval features independently of whether the
+            # FAISS index is in use, matching infer/vc/pipeline.py's
+            # Pipeline.vc(): protect must still gate the model input on
+            # unvoiced/silent frames even when index_rate == 0 or the index
+            # lookup returns no valid neighbors (ix has a negative id).
+            feats0 = feats.clone()
         try:
             if hasattr(self, "index") and self.index_rate != 0:
                 npy = feats[0][skip_head // 2 :].cpu().numpy().astype("float32")
@@ -278,6 +295,7 @@ class RVC:
         p_len = input_wav.shape[0] // 160
         factor = pow(2, self.formant_shift / 12)
         return_length2 = int(np.ceil(return_length * factor))
+        raw_pitchf = None
         if self.if_f0 == 1:
             f0_extractor_frame = block_frame_16k + 800
             if f0method == "rmvpe":
@@ -293,10 +311,31 @@ class RVC:
             self.cache_pitch[4 - pitch.shape[0] :] = pitch[3:-1]
             self.cache_pitchf[4 - pitch.shape[0] :] = pitchf[3:-1]
             cache_pitch = self.cache_pitch[None, -p_len:]
-            cache_pitchf = self.cache_pitchf[None, -p_len:] * return_length2 / return_length
+            raw_pitchf = self.cache_pitchf[None, -p_len:]
+            cache_pitchf = raw_pitchf * return_length2 / return_length
         t4 = ttime()
         feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)
         feats = feats[:, :p_len, :]
+        if feats0 is not None:
+            feats0 = F.interpolate(
+                feats0.permute(0, 2, 1), scale_factor=2
+            ).permute(0, 2, 1)
+            feats0 = feats0[:, : feats.shape[1], :]
+        if feats0 is not None and raw_pitchf is not None:
+            src = raw_pitchf[:, : feats.shape[1]]
+            if src.shape[1] == feats.shape[1]:
+                pitchff = src.clone()
+                pitchff[src > 0] = 1
+                pitchff[src < 1] = self.protect
+                pitchff = pitchff.unsqueeze(-1)
+                feats = feats * pitchff + feats0 * (1 - pitchff)
+                feats = feats.to(feats0.dtype)
+            elif report_status:
+                printt(
+                    "protect skipped: length mismatch (pitchf=%d, feats=%d)",
+                    src.shape[1],
+                    feats.shape[1],
+                )
         p_len_tensor = torch.LongTensor([p_len]).to(self.device)
         sid = torch.LongTensor([0]).to(self.device)
         skip_head_value = int(skip_head)

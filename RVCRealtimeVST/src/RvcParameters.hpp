@@ -19,6 +19,7 @@ enum ParameterId : uint32_t {
     kParamOutputGain,
     kParamPitchCeiling,
     kParamPitchKnee,
+    kParamProtect,
     kParamStatus,
     kParamInferMs,
     kParamDroppedBlocks,
@@ -56,6 +57,7 @@ inline constexpr const char* dryWet = "mix";
 inline constexpr const char* outputGain = "output_gain";
 inline constexpr const char* pitchCeiling = "pitch_ceiling";
 inline constexpr const char* pitchKnee = "pitch_knee";
+inline constexpr const char* protect = "protect";
 } // namespace ids
 
 inline const char* stateKey(const StateId id)

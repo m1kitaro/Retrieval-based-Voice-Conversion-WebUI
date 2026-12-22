@@ -27,6 +27,7 @@ enum EParams {
   kOutputGain,
   kPitchCeiling,
   kPitchKnee,
+  kProtect,
   kNumParams
 };
 

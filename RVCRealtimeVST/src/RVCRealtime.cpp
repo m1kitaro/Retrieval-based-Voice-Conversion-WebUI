@@ -167,6 +167,12 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
   GetParam(kPitchCeiling)->InitDouble("Pitch Ceiling", 1100.0, 300.0, 1100.0, 1.0, "Hz");
   GetParam(kPitchCeiling)->SetDisplayText(1100.0, "Off");
   GetParam(kPitchKnee)->InitDouble("Pitch Knee", 5.0, 1.0, 12.0, 0.1, "st");
+  // Default to Off (0.5) so opening a project saved before this parameter
+  // existed does not silently enable protect (UnserializeState leaves any
+  // parameter the saved chunk doesn't reach at its InitDouble default).
+  // Users who want the conventional RVC default must opt in explicitly.
+  GetParam(kProtect)->InitDouble("Protect", 0.5, 0.0, 0.5, 0.001);
+  GetParam(kProtect)->SetDisplayText(0.5, "Off");
 
   LoadUserConfiguration();
   if (mPythonPath.GetLength() == 0 && mRvcRoot.GetLength() > 0) {
@@ -243,13 +249,13 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
     graphics->AttachControl(new ITextControl(IRECT(96, 266, 750, 290), "Select RVC root and Python runtime",
                                               IText(12.f, kAmber, "Roboto-Regular", EAlign::Near)), kCtrlStatusDetail);
 
-    // Slider grid: 3 columns, the fourth row is the pitch limiter
+    // Slider grid: 3 columns x 4 rows (12 conversion controls); VOICE below
     struct SliderLayout { int param; const char* label; };
     const SliderLayout sliders[] = {
       {kPitch, "PITCH"}, {kFormant, "FORMANT"}, {kIndexRate, "INDEX"},
       {kRmsMix, "RMS MIX"}, {kThreshold, "GATE"}, {kDryWet, "MIX"},
       {kBlockMs, "BLOCK"}, {kCrossfadeMs, "CROSSFADE"}, {kExtraMs, "CONTEXT"},
-      {kPitchCeiling, "CEILING"}, {kPitchKnee, "KNEE"}
+      {kPitchCeiling, "CEILING"}, {kPitchKnee, "KNEE"}, {kProtect, "PROTECT"}
     };
     constexpr int kSliderCount = static_cast<int>(sizeof(sliders) / sizeof(sliders[0]));
     const float gridLeft = 30.f, gridTop = 300.f;
@@ -266,14 +272,14 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
                                                    sliders[i].label, style, true, EDirection::Horizontal));
     }
     {
-      // VOICE readout in the last cell of the limiter row
-      const float x = gridLeft + 2 * (cellWidth + gapX);
-      const float y = gridTop + 3 * (cellHeight + gapY);
-      const IRECT cell(x, y, x + cellWidth, y + cellHeight);
-      graphics->AttachControl(new IPanelControl(cell, kPanel));
-      graphics->AttachControl(new ITextControl(cell.GetFromTop(26.f).GetTranslated(0.f, 6.f), "VOICE",
-                                                IText(13.f, kMuted, "Roboto-Regular", EAlign::Center)));
-      graphics->AttachControl(new ITextControl(cell.GetFromBottom(32.f).GetTranslated(0.f, -4.f), "--",
+      const float voiceTop = gridTop + 4 * (cellHeight + gapY) + 2.f;
+      const float voiceHeight = 40.f;
+      const float voiceRight = gridLeft + 3 * cellWidth + 2 * gapX;
+      const IRECT bar(gridLeft, voiceTop, voiceRight, voiceTop + voiceHeight);
+      graphics->AttachControl(new IPanelControl(bar, kPanel));
+      graphics->AttachControl(new ITextControl(bar.GetFromLeft(80.f).GetTranslated(12.f, 10.f), "VOICE",
+                                                IText(13.f, kMuted, "Roboto-Regular", EAlign::Near)));
+      graphics->AttachControl(new ITextControl(bar.GetFromRight(520.f).GetTranslated(-8.f, 10.f), "--",
                                                 IText(13.f, kText, "Roboto-Regular", EAlign::Center)), kCtrlVoice);
     }
 

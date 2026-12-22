@@ -18,7 +18,7 @@ namespace rvc {
 namespace {
 
 constexpr uint32_t kMagic = 0x50564352; // RVCP
-constexpr uint32_t kProtocolVersion = 2;
+constexpr uint32_t kProtocolVersion = 3;
 constexpr uint32_t kHeaderBytes = 4096;
 constexpr uint32_t kMaxFrames = 1048576;
 constexpr uint32_t kMapBytes = kHeaderBytes + kMaxFrames * sizeof(float) * 2;
@@ -28,6 +28,7 @@ constexpr uint32_t kStatusTextOffset = 128;
 // Pitch limiter request slots and VOICE readout response slots.
 constexpr uint32_t kPitchCeilingOffset = 68;
 constexpr uint32_t kPitchKneeOffset = 72;
+constexpr uint32_t kProtectOffset = 88;
 constexpr uint32_t kVoiceInOffset = 76;
 constexpr uint32_t kVoiceOutOffset = 80;
 constexpr uint32_t kVoiceLimitedOffset = 84;
@@ -488,6 +489,7 @@ bool WorkerClient::processOneBlock()
     writeAt<uint32_t>(ipc_->view, 64, static_cast<uint32_t>(std::round(parameters_[kParamF0Method].load(std::memory_order_relaxed))));
     writeAt<float>(ipc_->view, kPitchCeilingOffset, parameters_[kParamPitchCeiling].load(std::memory_order_relaxed));
     writeAt<float>(ipc_->view, kPitchKneeOffset, parameters_[kParamPitchKnee].load(std::memory_order_relaxed));
+    writeAt<float>(ipc_->view, kProtectOffset, parameters_[kParamProtect].load(std::memory_order_relaxed));
     std::memcpy(static_cast<unsigned char*>(ipc_->view) + kInputOffset, requestBuffer_.data(), frames * sizeof(float));
     SetEvent(ipc_->requestEvent);
 

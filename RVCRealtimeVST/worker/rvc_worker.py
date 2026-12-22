@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import math
 import mmap
 import os
 import struct
@@ -14,7 +15,7 @@ import traceback
 from pathlib import Path
 
 MAGIC = 0x50564352
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 HEADER_BYTES = 4096
 MAX_FRAMES = 1048576
 # infer/rtrvc.py keeps a fixed-size pitch cache of this many 10 ms frames.
@@ -28,6 +29,7 @@ STATUS_TEXT_OFFSET = 128
 # Request slots written by the plugin for every block.
 PITCH_CEILING_OFFSET = 68
 PITCH_KNEE_OFFSET = 72
+PROTECT_OFFSET = 88
 # Response slots read back by the plugin for the VOICE readout.
 VOICE_IN_OFFSET = 76
 VOICE_OUT_OFFSET = 80
@@ -54,6 +56,12 @@ VOICE_STATS_FRAMES = 3000
 # Frames quieter than this are left out of the readout. rtrvc interpolates F0
 # across unvoiced frames, so silence would otherwise drag the median around.
 VOICE_STATS_MIN_DBFS = -45.0
+
+
+def sanitize_protect(protect: float) -> float:
+    if not math.isfinite(protect):
+        return 0.5
+    return max(0.0, min(0.5, float(protect)))
 
 
 def hz_to_midi(hz):
@@ -210,6 +218,8 @@ class RVCStreamEngine:
         self.last_pitch = None
         self.last_formant = None
         self.last_index_rate = None
+        self.last_protect = None
+        self._protect_unsupported_logged = False
 
         # Pitch limiter. rtrvc multiplies F0 by a fixed transpose; wrap its
         # get_f0 so the shifted contour can be compressed below a ceiling
@@ -311,12 +321,22 @@ class RVCStreamEngine:
 
     def process(self, audio, pitch: float, formant: float, index_rate: float,
                 rms_mix: float, threshold: float, f0_method: int,
-                pitch_ceiling_hz: float = 0.0, pitch_knee_st: float = 5.0):
+                pitch_ceiling_hz: float = 0.0, pitch_knee_st: float = 5.0,
+                protect: float = 0.5):
         np = self.np
         torch = self.torch
         F = self.F
         if len(audio) != self.block_frame:
             raise ValueError(f"block mismatch: worker={self.block_frame}, request={len(audio)}")
+
+        protect = sanitize_protect(protect)
+        if hasattr(self.rvc, "change_protect"):
+            if self.last_protect != protect:
+                self.rvc.change_protect(protect)
+                self.last_protect = protect
+        elif not self._protect_unsupported_logged:
+            print("rtrvc.RVC has no change_protect; protect is disabled")
+            self._protect_unsupported_logged = True
 
         if self.last_pitch != pitch:
             self.rvc.change_key(pitch)
@@ -459,6 +479,7 @@ def run(args: argparse.Namespace) -> int:
                 read_value(shared, 64, "I"),
                 read_value(shared, PITCH_CEILING_OFFSET, "f"),
                 read_value(shared, PITCH_KNEE_OFFSET, "f"),
+                read_value(shared, PROTECT_OFFSET, "f"),
             )
             output_view[:frames] = processed
             write_value(shared, VOICE_IN_OFFSET, "f", engine.voice_in_hz)

@@ -90,6 +90,23 @@ class RVC:
             self.index_path = index_path
             self.index_rate = index_rate
             self.protect = 0.5
+            # --- Extension B (UV-aware protect) ---
+            # This is an m1kitaro-fork extension, NOT part of RVC's upstream
+            # pipeline.py protect, and not part of the feature/protect-port
+            # change this patch applies on top of. Upstream protect (and the
+            # rtrvc.py port in feature/protect-port) gates on the
+            # *interpolated* cache_pitchf, which is almost never exactly 0
+            # unless the whole inference window is unvoiced (get_f0's
+            # np.interp fills short unvoiced gaps from neighboring voiced
+            # frames). That means protect never engages for a short unvoiced
+            # consonant sitting between voiced vowels. This cache tracks the
+            # *pre-interpolation* voiced/unvoiced flag in parallel with
+            # cache_pitch/cache_pitchf so protect can still react to those
+            # short gaps.
+            self.cache_uv = torch.ones(
+                1024, device=self.device, dtype=torch.bool
+            )
+            self.protect_use_uv_mask = True
             self.cache_pitch = torch.zeros(
                 1024, device=self.device, dtype=torch.long
             )
@@ -154,6 +171,14 @@ class RVC:
             new_protect = max(0.0, min(0.5, new_protect))
         self.protect = new_protect
 
+    def change_protect_mode(self, use_uv_mask: bool):
+        """Toggle Extension B. True = gate protect on the pre-interpolation
+        UV flag (reacts to short unvoiced consonants). False = fall back to
+        feature/protect-port's ported behaviour (gate on interpolated
+        pitchf, upstream-pipeline-compatible). Defaults to True; set False
+        to A/B test against the plain ported protect without rebuilding."""
+        self.protect_use_uv_mask = bool(use_uv_mask)
+
     def get_f0_post(self, f0):
         if not torch.is_tensor(f0):
             f0 = torch.from_numpy(f0)
@@ -168,10 +193,23 @@ class RVC:
         return f0_coarse, f0
 
     def get_f0(self, x, f0_up_key, method="rmvpe"):
+        """Wraps the method-specific extractors to additionally capture the
+        pre-interpolation voiced/unvoiced flag for Extension B. Each
+        extractor still does its own np.interp fill internally (unchanged);
+        this wrapper only records uv = (f0 == 0) right before that fill.
+        The result is stashed on self.last_uv rather than returned, so the
+        existing (coarse, f0) call signature used elsewhere (including the
+        pitch-ceiling limiter's get_f0 wrapper in rvc_worker.py) is
+        unaffected."""
+        coarse, f0, uv = self._get_f0_with_uv(x, f0_up_key, method)
+        self.last_uv = uv
+        return coarse, f0
+
+    def _get_f0_with_uv(self, x, f0_up_key, method="rmvpe"):
         if method == "rmvpe":
-            return self.get_f0_rmvpe(x, f0_up_key)
+            return self.get_f0_rmvpe_with_uv(x, f0_up_key)
         if method == "fcpe":
-            return self.get_f0_fcpe(x, f0_up_key)
+            return self.get_f0_fcpe_with_uv(x, f0_up_key)
         if method != "pm":
             raise ValueError(f"Unsupported F0 method: {method}")
         x = x.cpu().numpy()
@@ -191,12 +229,14 @@ class RVC:
             f0 = np.pad(f0, (0, p_len - len(f0)))
         f0 = f0[:p_len]
         uv = f0 == 0
+        uv_pre = uv.copy()
         if np.any(~uv):
             f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
         f0 *= pow(2, f0_up_key / 12)
-        return self.get_f0_post(f0)
+        coarse, f0_out = self.get_f0_post(f0)
+        return coarse, f0_out, torch.from_numpy(uv_pre).to(self.device)
 
-    def get_f0_rmvpe(self, x, f0_up_key):
+    def get_f0_rmvpe_with_uv(self, x, f0_up_key):
         if hasattr(self, "model_rmvpe") == False:
             from infer.rmvpe import RMVPE
 
@@ -208,12 +248,14 @@ class RVC:
             )
         f0 = self.model_rmvpe.infer_from_audio(x, thred=0.03)
         uv = f0 == 0
+        uv_pre = uv.copy()
         if np.any(~uv):
             f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
         f0 *= pow(2, f0_up_key / 12)
-        return self.get_f0_post(f0)
+        coarse, f0_out = self.get_f0_post(f0)
+        return coarse, f0_out, torch.from_numpy(uv_pre).to(self.device)
 
-    def get_f0_fcpe(self, x, f0_up_key):
+    def get_f0_fcpe_with_uv(self, x, f0_up_key):
         if hasattr(self, "model_fcpe") == False:
             from infer.fcpe import FCPEInfer
 
@@ -226,10 +268,12 @@ class RVC:
             threshold=0.006,
         ).squeeze().detach().cpu().numpy()
         uv = f0 == 0
+        uv_pre = uv.copy()
         if np.any(~uv):
             f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
         f0 *= pow(2, f0_up_key / 12)
-        return self.get_f0_post(f0)
+        coarse, f0_out = self.get_f0_post(f0)
+        return coarse, f0_out, torch.from_numpy(uv_pre).to(self.device)
 
     def infer(
         self,
@@ -296,6 +340,7 @@ class RVC:
         factor = pow(2, self.formant_shift / 12)
         return_length2 = int(np.ceil(return_length * factor))
         raw_pitchf = None
+        raw_uv = None
         if self.if_f0 == 1:
             f0_extractor_frame = block_frame_16k + 800
             if f0method == "rmvpe":
@@ -305,14 +350,20 @@ class RVC:
                 self.f0_up_key - self.formant_shift,
                 f0method,
             )
+            uv_frame = self.last_uv  # set by get_f0() just above
             shift = block_frame_16k // 160
             self.cache_pitch[:-shift] = self.cache_pitch[shift:].clone()
             self.cache_pitchf[:-shift] = self.cache_pitchf[shift:].clone()
+            self.cache_uv[:-shift] = self.cache_uv[shift:].clone()
             self.cache_pitch[4 - pitch.shape[0] :] = pitch[3:-1]
             self.cache_pitchf[4 - pitch.shape[0] :] = pitchf[3:-1]
+            # uv_frame aligns 1:1 with pitch/pitchf (same slice window), so
+            # apply the identical [3:-1] trim and placement.
+            self.cache_uv[4 - uv_frame.shape[0] :] = uv_frame[3:-1]
             cache_pitch = self.cache_pitch[None, -p_len:]
             raw_pitchf = self.cache_pitchf[None, -p_len:]
             cache_pitchf = raw_pitchf * return_length2 / return_length
+            raw_uv = self.cache_uv[None, -p_len:]
         t4 = ttime()
         feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)
         feats = feats[:, :p_len, :]
@@ -322,20 +373,47 @@ class RVC:
             ).permute(0, 2, 1)
             feats0 = feats0[:, : feats.shape[1], :]
         if feats0 is not None and raw_pitchf is not None:
-            src = raw_pitchf[:, : feats.shape[1]]
-            if src.shape[1] == feats.shape[1]:
-                pitchff = src.clone()
-                pitchff[src > 0] = 1
-                pitchff[src < 1] = self.protect
-                pitchff = pitchff.unsqueeze(-1)
-                feats = feats * pitchff + feats0 * (1 - pitchff)
-                feats = feats.to(feats0.dtype)
-            elif report_status:
-                printt(
-                    "protect skipped: length mismatch (pitchf=%d, feats=%d)",
-                    src.shape[1],
-                    feats.shape[1],
-                )
+            use_uv_mask = (
+                getattr(self, "protect_use_uv_mask", True) and raw_uv is not None
+            )
+            if use_uv_mask:
+                # --- Extension B: gate on the pre-interpolation UV flag ---
+                # uv=True (pre-interpolation silence/unvoiced) -> protect;
+                # uv=False (was voiced before interpolation ever ran) -> 1.0.
+                # Unlike feature/protect-port's ported behaviour, this also
+                # fires for a short unvoiced consonant sandwiched between
+                # voiced vowels, because that frame's raw uv flag survives
+                # even though cache_pitchf's interpolated value for it is no
+                # longer 0.
+                uv_src = raw_uv[:, : feats.shape[1]]
+                if uv_src.shape[1] == feats.shape[1]:
+                    pitchff = torch.ones_like(uv_src, dtype=feats0.dtype)
+                    pitchff[uv_src] = self.protect
+                    pitchff = pitchff.unsqueeze(-1)
+                    feats = feats * pitchff + feats0 * (1 - pitchff)
+                    feats = feats.to(feats0.dtype)
+                elif report_status:
+                    printt(
+                        "protect skipped: length mismatch (uv=%d, feats=%d)",
+                        uv_src.shape[1],
+                        feats.shape[1],
+                    )
+            else:
+                # --- Fallback: feature/protect-port's ported behaviour ---
+                src = raw_pitchf[:, : feats.shape[1]]
+                if src.shape[1] == feats.shape[1]:
+                    pitchff = src.clone()
+                    pitchff[src > 0] = 1
+                    pitchff[src < 1] = self.protect
+                    pitchff = pitchff.unsqueeze(-1)
+                    feats = feats * pitchff + feats0 * (1 - pitchff)
+                    feats = feats.to(feats0.dtype)
+                elif report_status:
+                    printt(
+                        "protect skipped: length mismatch (pitchf=%d, feats=%d)",
+                        src.shape[1],
+                        feats.shape[1],
+                    )
         p_len_tensor = torch.LongTensor([p_len]).to(self.device)
         sid = torch.LongTensor([0]).to(self.device)
         skip_head_value = int(skip_head)

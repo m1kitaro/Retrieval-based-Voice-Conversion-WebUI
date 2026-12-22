@@ -167,7 +167,11 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
   GetParam(kPitchCeiling)->InitDouble("Pitch Ceiling", 1100.0, 300.0, 1100.0, 1.0, "Hz");
   GetParam(kPitchCeiling)->SetDisplayText(1100.0, "Off");
   GetParam(kPitchKnee)->InitDouble("Pitch Knee", 5.0, 1.0, 12.0, 0.1, "st");
-  GetParam(kProtect)->InitDouble("Protect", 0.33, 0.0, 0.5, 0.001);
+  // Default to Off (0.5) so opening a project saved before this parameter
+  // existed does not silently enable protect (UnserializeState leaves any
+  // parameter the saved chunk doesn't reach at its InitDouble default).
+  // Users who want the conventional RVC default must opt in explicitly.
+  GetParam(kProtect)->InitDouble("Protect", 0.5, 0.0, 0.5, 0.001);
   GetParam(kProtect)->SetDisplayText(0.5, "Off");
 
   LoadUserConfiguration();

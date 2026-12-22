@@ -257,16 +257,18 @@ class RVC:
             feats = torch.cat((feats, feats[:, -1:, :]), 1)
         t2 = ttime()
         feats0 = None
+        if self.protect < 0.5 - 1e-6 and self.if_f0 == 1:
+            # Snapshot pre-retrieval features independently of whether the
+            # FAISS index is in use, matching infer/vc/pipeline.py's
+            # Pipeline.vc(): protect must still gate the model input on
+            # unvoiced/silent frames even when index_rate == 0 or the index
+            # lookup returns no valid neighbors (ix has a negative id).
+            feats0 = feats.clone()
         try:
             if hasattr(self, "index") and self.index_rate != 0:
                 npy = feats[0][skip_head // 2 :].cpu().numpy().astype("float32")
                 score, ix = self.index.search(npy, k=8)
                 if (ix >= 0).all():
-                    if (
-                        self.protect < 0.5 - 1e-6
-                        and self.if_f0 == 1
-                    ):
-                        feats0 = feats.clone()
                     weight = np.square(1 / score)
                     weight /= weight.sum(axis=1, keepdims=True)
                     npy = np.sum(
@@ -328,6 +330,12 @@ class RVC:
                 pitchff = pitchff.unsqueeze(-1)
                 feats = feats * pitchff + feats0 * (1 - pitchff)
                 feats = feats.to(feats0.dtype)
+            elif report_status:
+                printt(
+                    "protect skipped: length mismatch (pitchf=%d, feats=%d)",
+                    src.shape[1],
+                    feats.shape[1],
+                )
         p_len_tensor = torch.LongTensor([p_len]).to(self.device)
         sid = torch.LongTensor([0]).to(self.device)
         skip_head_value = int(skip_head)
